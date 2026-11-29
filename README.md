@@ -1,0 +1,39 @@
+# git-reword
+
+`git reword` changes one commit message in the history reachable from `HEAD`. It uses `git commit-tree` to recreate the target and its descendants with their original trees and parent order, remapping any recreated parents. That preserves merge topology and the recorded contents of hand-resolved merges.
+
+Git documents a merge-history limitation for its built-in `git history reword`. This tool covers the case where a merge sits between the target and `HEAD`. [Git history documentation](https://git-scm.com/docs/git-history)
+
+## Install
+
+From a checkout of this repository, symlink the executable into a directory on your `PATH`.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$PWD/git-reword" "$HOME/.local/bin/git-reword"
+```
+
+## Use
+
+```text
+git reword <commit> [--update-refs=(branches|head)] [--dry-run]
+```
+
+The target must be reachable from `HEAD`. Git's configured editor opens the current message. Save a changed, non-empty message to apply the rewrite. An unchanged message exits successfully. An empty message or failed editor exits with an error. The editor hint uses Git's comment character. Message cleanup removes lines that start with that character. The index and worktree are preserved, including staged and unstaged changes.
+
+- The default `--update-refs=branches` moves `HEAD` and eligible local branches whose tips are recreated by the rewrite. Branches checked out in another worktree are excluded.
+- `--update-refs=head` limits the update to the current branch or detached `HEAD`.
+- `--dry-run` opens the editor and prints the proposed ref moves. It leaves refs in place and can create unreachable commit objects.
+
+The command reports remote-tracking refs that contain the target before opening the editor. Successful updates print the old and new IDs for `HEAD` and any additional branches moved. Git applies the updates in one guarded ref transaction. The reflog records the old tip and the new message's subject.
+
+## Limits
+
+- Start with an existing `HEAD` and finish any rebase, merge, cherry-pick, revert, or bisect before rewording.
+- Each recreated commit retains its author and its encoding. Descendant messages retain their exact bytes. Git supplies the committer identity and timestamp for the rewrite. For a target with a legacy encoding, save the edited message in that encoding.
+- If Git normalizes an author header, encoding, or message bytes during reconstruction, the command aborts before updating refs. One example is an author timezone stored as `-0000`, which Git writes as `+0000`.
+- Recreated commits lose embedded signed-tag metadata. Old commit signatures are dropped or replaced according to `commit.gpgsign`. The command reports these changes.
+- Each worktree has one `git reword` editor at a time. After a forced termination, a stale directory at `git rev-parse --git-path reword-edit.lock` can be removed once the editor and command have exited.
+- A Git alias named `reword` can shadow the executable.
+
+Run the test suite with `sh test/run`. It builds disposable repositories under `/tmp` and uses `git history reword` as an additional linear-history check when available.
