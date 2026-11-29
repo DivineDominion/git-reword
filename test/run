@@ -224,6 +224,67 @@ cmp -s "$tmp/status-before" "$tmp/status-after" || fail 'dirty status changed'
 cmp -s "$tmp/index-before" "$tmp/index-after" || fail 'staged contents changed'
 cmp -s "$tmp/worktree-before" "$tmp/worktree-after" || fail 'worktree contents changed'
 
+fixture operations
+old_head=$d
+make_editor
+for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_START; do
+  operation_path=$(git rev-parse --git-path "$operation")
+  : >"$operation_path"
+  if REWORD_MESSAGE='must not run' git reword "$b" >"$tmp/operation-output" 2>"$tmp/operation-error"; then
+    fail "operation $operation unexpectedly permitted reword"
+  fi
+  rm -f "$operation_path"
+  assert_eq "$old_head" "$(git rev-parse HEAD)" "operation $operation leaves HEAD alone"
+done
+for operation in rebase-apply rebase-merge; do
+  operation_path=$(git rev-parse --git-path "$operation")
+  mkdir "$operation_path"
+  if REWORD_MESSAGE='must not run' git reword "$b" >"$tmp/operation-output" 2>"$tmp/operation-error"; then
+    fail "operation $operation unexpectedly permitted reword"
+  fi
+  rmdir "$operation_path"
+  assert_eq "$old_head" "$(git rev-parse HEAD)" "operation $operation leaves HEAD alone"
+done
+
+operation_path=$(git rev-parse --git-path sequencer)
+mkdir "$operation_path"
+if REWORD_MESSAGE='must not run' git reword "$b" >"$tmp/operation-output" 2>"$tmp/operation-error"; then
+  fail 'operation sequencer unexpectedly permitted reword'
+fi
+rmdir "$operation_path"
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'operation sequencer leaves HEAD alone'
+
+fixture operation-after-editor
+old_head=$d
+operation_editor=$tmp/operation-editor
+cat >"$operation_editor" <<'EOF'
+#!/bin/sh
+: > "$(git rev-parse --git-path MERGE_HEAD)"
+printf 'changed' >"$1"
+EOF
+chmod +x "$operation_editor"
+GIT_EDITOR=$operation_editor
+export GIT_EDITOR
+if git reword "$b" >"$tmp/after-operation-output" 2>"$tmp/after-operation-error"; then
+  fail 'operation begun during editing unexpectedly permitted reword'
+fi
+rm -f "$(git rev-parse --git-path MERGE_HEAD)"
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'operation begun during editing leaves HEAD alone'
+
+fixture locked-editor
+old_head=$d
+editmsg=$(git rev-parse --git-path COMMIT_EDITMSG)
+printf 'pre-existing edit message\n' >"$editmsg"
+cp "$editmsg" "$tmp/lock-editmsg-before"
+lock=$(git rev-parse --git-path reword-edit.lock)
+mkdir "$lock"
+if GIT_EDITOR=: git reword "$b" >"$tmp/lock-output" 2>"$tmp/lock-error"; then
+  fail 'second editor unexpectedly acquired lock'
+fi
+rmdir "$lock"
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'editor lock leaves HEAD alone'
+cmp -s "$tmp/lock-editmsg-before" "$editmsg" || fail 'editor lock changed COMMIT_EDITMSG'
+
 fixture raw-noop
 old_head=$d
 git cat-file commit "$d" >"$tmp/raw-noop-before"

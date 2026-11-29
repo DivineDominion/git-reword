@@ -9,6 +9,17 @@ die() {
 [ "$#" -eq 1 ] || die 'usage: git reword <commit>'
 git rev-parse --git-dir >/dev/null 2>&1 || die 'not a Git repository'
 
+operation_in_progress() {
+  for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_START; do
+    [ ! -e "$(git rev-parse --git-path "$operation")" ] || return 0
+  done
+  for operation in rebase-apply rebase-merge sequencer; do
+    [ ! -d "$(git rev-parse --git-path "$operation")" ] || return 0
+  done
+  return 1
+}
+
+operation_in_progress && die 'a Git operation is already in progress'
 head=$(git rev-parse --verify HEAD 2>/dev/null) || die 'HEAD is unborn'
 target=$(git rev-parse --verify --end-of-options "$1^{commit}" 2>/dev/null) || die "not a commit: $1"
 git merge-base --is-ancestor "$target" "$head" || die 'commit is not an ancestor of HEAD'
@@ -16,6 +27,9 @@ git merge-base --is-ancestor "$target" "$head" || die 'commit is not an ancestor
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-reword.XXXXXX") || die 'cannot create temporary directory'
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+edit_lock=$(git rev-parse --git-path reword-edit.lock)
+mkdir "$edit_lock" 2>/dev/null || die 'another git reword editor is already open'
+trap 'rm -rf "$tmp"; rmdir "$edit_lock" 2>/dev/null || :' EXIT
 editmsg=$(git rev-parse --git-path COMMIT_EDITMSG)
 original=$tmp/original-message
 template=$tmp/editor-template
@@ -35,6 +49,7 @@ cmp -s "$template" "$editmsg" && exit 0
 git stripspace --strip-comments <"$editmsg" >"$cleaned"
 [ -s "$cleaned" ] || die 'empty commit message'
 cmp -s "$original" "$cleaned" && exit 0
+operation_in_progress && die 'a Git operation began while editing'
 
 map=$tmp/map
 mkdir "$map"
