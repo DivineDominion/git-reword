@@ -103,6 +103,17 @@ assert_graph() {
   done <"$pairs"
 }
 
+linear_fixture() {
+  repo=$tmp/linear-$1
+  git init -q -b main "$repo"
+  cd "$repo"
+  git config user.name Tester
+  git config user.email tester@example.invalid
+  commit 21 -m A; a=$(git rev-parse HEAD)
+  commit 22 -m B; b=$(git rev-parse HEAD)
+  commit 23 -m C; c=$(git rev-parse HEAD)
+}
+
 make_editor
 fixture two-merges
 old_head=$d old_side=$side
@@ -309,5 +320,114 @@ git init -q -b main "$unborn"
 if git -C "$unborn" reword HEAD >"$tmp/unborn-output" 2>"$tmp/unborn-error"; then
   fail 'unborn HEAD unexpectedly permitted reword'
 fi
+
+linear_fixture ref-default
+make_editor
+git branch other "$b"
+REWORD_MESSAGE='B rewritten' git reword "$b" >"$tmp/ref-default-output"
+new_head=$(git rev-parse HEAD)
+new_b=$(git rev-parse HEAD^)
+assert_eq "$new_b" "$(git rev-parse other)" 'default mode moves a branch at the rewritten target'
+grep -F "HEAD $c -> $new_head" "$tmp/ref-default-output" >/dev/null || fail 'default mode prints HEAD mapping'
+grep -F "refs/heads/other $b -> $new_b" "$tmp/ref-default-output" >/dev/null || fail 'default mode prints branch mapping'
+assert_eq 'reword: B rewritten' "$(git reflog -1 --format=%gs HEAD)" 'reword reflog subject'
+assert_eq "$c" "$(git rev-parse 'HEAD@{1}')" 'reword reflog old oid'
+
+linear_fixture ref-head-dry
+make_editor
+git branch other "$b"
+REWORD_MESSAGE='B rewritten' git reword "$b" --update-refs=head
+new_b=$(git rev-parse HEAD^)
+assert_eq "$b" "$(git rev-parse other)" 'head mode leaves other branch unchanged'
+old_head=$(git rev-parse HEAD)
+REWORD_MESSAGE='B rewritten again' git reword "$new_b" --dry-run >"$tmp/ref-dry-output"
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'dry-run leaves HEAD unchanged'
+assert_eq "$b" "$(git rev-parse other)" 'dry-run leaves other branch unchanged'
+grep -F 'dry-run: no refs updated' "$tmp/ref-dry-output" >/dev/null || fail 'dry-run announces no ref update'
+grep -F "HEAD $old_head ->" "$tmp/ref-dry-output" >/dev/null || fail 'dry-run prints HEAD mapping'
+
+linear_fixture ref-stale
+make_editor
+git branch other "$c"
+git branch topic "$b"
+stale_editor=$tmp/stale-ref-editor
+cat >"$stale_editor" <<'EOF'
+#!/bin/sh
+git update-ref refs/heads/other "$REWORD_STALE_OID"
+printf '%s' "$REWORD_MESSAGE" > "$1"
+EOF
+chmod +x "$stale_editor"
+if REWORD_STALE_OID="$a" REWORD_MESSAGE='B rewritten' GIT_EDITOR="$stale_editor" git reword "$b"; then
+  fail 'stale branch allowed ref transaction'
+fi
+assert_eq "$c" "$(git rev-parse HEAD)" 'stale branch leaves HEAD unchanged'
+assert_eq "$b" "$(git rev-parse topic)" 'stale branch leaves other candidates unchanged'
+
+linear_fixture ref-worktree
+make_editor
+git branch held "$b"
+git worktree add -q "$tmp/held-worktree" held
+REWORD_MESSAGE='B rewritten' git reword "$b"
+assert_eq "$b" "$(git rev-parse held)" 'other-worktree branch is skipped'
+
+linear_fixture ref-detached
+git checkout -q --detach
+REWORD_MESSAGE='B rewritten' GIT_EDITOR="$editor" git reword "$b" --update-refs=head
+[ "$c" != "$(git rev-parse HEAD)" ] || fail 'detached HEAD did not move in head mode'
+assert_eq "$c" "$(git rev-parse main)" 'detached branch ref stays unchanged'
+
+
+linear_fixture ref-switched-worktree
+git branch held "$c"
+worktree_editor=$tmp/worktree-editor
+cat >"$worktree_editor" <<'EOF'
+#!/bin/sh
+git worktree add -q "$REWORD_WORKTREE" held
+printf '%s' "$REWORD_MESSAGE" > "$1"
+EOF
+chmod +x "$worktree_editor"
+REWORD_WORKTREE="$tmp/new-held" REWORD_MESSAGE='B rewritten' GIT_EDITOR="$worktree_editor" git reword "$b"
+assert_eq "$c" "$(git rev-parse held)" 'branch occupied during editor is skipped'
+
+linear_fixture ref-switched-head
+git branch other "$c"
+switch_editor=$tmp/switch-editor
+cat >"$switch_editor" <<'EOF'
+#!/bin/sh
+git switch -q other
+printf '%s' "$REWORD_MESSAGE" > "$1"
+EOF
+chmod +x "$switch_editor"
+if REWORD_MESSAGE='B rewritten' GIT_EDITOR="$switch_editor" git reword "$b"; then
+  fail 'same-oid editor checkout allowed a ref update'
+fi
+assert_eq "$c" "$(git rev-parse main)" 'original branch stays put after editor checkout'
+assert_eq "$c" "$(git rev-parse other)" 'new checked-out branch stays put after editor checkout'
+
+linear_fixture ref-remote-report
+git update-ref refs/remotes/origin/main "$c"
+report_editor=$tmp/report-editor
+cat >"$report_editor" <<'EOF'
+#!/bin/sh
+grep -F -- 'refs/remotes/origin/main' "$REWORD_STDERR" >/dev/null || exit 72
+printf '%s' "$REWORD_MESSAGE" > "$1"
+EOF
+chmod +x "$report_editor"
+REWORD_STDERR="$tmp/remote.err" REWORD_MESSAGE='B rewritten' GIT_EDITOR="$report_editor" git reword "$b" --dry-run >"$tmp/remote.out" 2>"$tmp/remote.err"
+
+linear_fixture ref-invalid-option
+marker=$tmp/editor-called
+marker_editor=$tmp/marker-editor
+cat >"$marker_editor" <<'EOF'
+#!/bin/sh
+: > "$REWORD_MARKER"
+exit 73
+EOF
+chmod +x "$marker_editor"
+if REWORD_MARKER="$marker" GIT_EDITOR="$marker_editor" git reword "$b" --update-refs=invalid; then
+  fail 'invalid ref mode succeeded'
+fi
+[ ! -e "$marker" ] || fail 'invalid ref mode opened the editor'
+
 
 printf '%s\n' 'ok - git reword preserves DAGs and raw descendant messages'

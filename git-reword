@@ -6,7 +6,21 @@ die() {
   exit 1
 }
 
-[ "$#" -eq 1 ] || die 'usage: git reword <commit>'
+usage='usage: git reword <commit> [--update-refs=(branches|head)] [--dry-run]'
+mode=branches
+dry_run=false
+target_arg=
+for arg in "$@"; do
+  case "$arg" in
+    --update-refs=branches) mode=branches ;;
+    --update-refs=head) mode=head ;;
+    --update-refs=*) die "invalid update-refs mode: ${arg#--update-refs=}" ;;
+    --dry-run) dry_run=true ;;
+    --*) die "$usage" ;;
+    *) [ -z "$target_arg" ] || die "$usage"; target_arg=$arg ;;
+  esac
+done
+[ -n "$target_arg" ] || die "$usage"
 git rev-parse --git-dir >/dev/null 2>&1 || die 'not a Git repository'
 
 operation_in_progress() {
@@ -21,12 +35,23 @@ operation_in_progress() {
 
 operation_in_progress && die 'a Git operation is already in progress'
 head=$(git rev-parse --verify HEAD 2>/dev/null) || die 'HEAD is unborn'
-target=$(git rev-parse --verify --end-of-options "$1^{commit}" 2>/dev/null) || die "not a commit: $1"
+head_ref=$(git symbolic-ref -q HEAD || :)
+target=$(git rev-parse --verify --end-of-options "$target_arg^{commit}" 2>/dev/null) || die "not a commit: $target_arg"
 git merge-base --is-ancestor "$target" "$head" || die 'commit is not an ancestor of HEAD'
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-reword.XXXXXX") || die 'cannot create temporary directory'
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+branch_snapshot=$tmp/branches
+branch_format='%(objectname) %(refname) %(if)%(worktreepath)%(then)busy%(end)%(if)%(symref)%(then)symbolic%(end)'
+if [ "$mode" = branches ]; then
+  git for-each-ref --format="$branch_format" refs/heads >"$branch_snapshot" || die 'cannot list local branches'
+fi
+git for-each-ref --contains "$target" --format='%(refname) %(symref)' refs/remotes >"$tmp/remotes" || die 'cannot list remote-tracking refs'
+while IFS=' ' read -r ref symref; do
+  [ -n "$symref" ] || printf '%s\n' "git reword: remote-tracking ref contains target: $ref" >&2
+done <"$tmp/remotes"
+
 edit_lock=$(git rev-parse --git-path reword-edit.lock)
 mkdir "$edit_lock" 2>/dev/null || die 'another git reword editor is already open'
 trap 'rm -rf "$tmp"; rmdir "$edit_lock" 2>/dev/null || :' EXIT
@@ -93,5 +118,29 @@ done
 
 new_head=$(cat "$map/$head")
 [ "$(git rev-parse "$new_head^{tree}")" = "$(git rev-parse "$head^{tree}")" ] || die 'rewritten HEAD has a different tree'
-git update-ref -m 'reword' HEAD "$new_head" "$head" || die 'HEAD changed during rewrite'
-printf '%s -> %s\n' "$head" "$new_head"
+subject=$(git show -s --format=%s "$new_target")
+updates=$tmp/updates
+rows=$tmp/rows
+printf 'option no-deref\nupdate %s %s %s\n' "${head_ref:-HEAD}" "$new_head" "$head" >"$updates"
+printf 'HEAD %s -> %s\n' "$head" "$new_head" >>"$rows"
+if [ "$mode" = branches ]; then
+  while IFS=' ' read -r old ref state; do
+    [ "$ref" = "$head_ref" ] && continue
+    [ -z "$state" ] || continue
+    [ -f "$map/$old" ] || continue
+    current_state=$(git for-each-ref --format='%(if)%(worktreepath)%(then)busy%(end)%(if)%(symref)%(then)symbolic%(end)' "$ref") || die "cannot inspect $ref"
+    [ -z "$current_state" ] || continue
+    new=$(cat "$map/$old")
+    printf '%s\n' 'option no-deref' >>"$updates"
+    printf 'update %s %s %s\n' "$ref" "$new" "$old" >>"$updates"
+    printf '%s %s -> %s\n' "$ref" "$old" "$new" >>"$rows"
+  done <"$branch_snapshot"
+fi
+if [ "$dry_run" = true ]; then
+  printf '%s\n' 'dry-run: no refs updated'
+  cat "$rows"
+  exit 0
+fi
+[ "$(git symbolic-ref -q HEAD || :)" = "$head_ref" ] || die 'HEAD changed during rewrite'
+git update-ref --create-reflog -m "reword: $subject" --stdin <"$updates" || die 'refs changed during rewrite'
+cat "$rows"
