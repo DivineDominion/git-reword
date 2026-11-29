@@ -1,0 +1,138 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-reword-test.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+PATH="$root:$PATH"
+export PATH
+
+fail() { printf '%s\n' "FAIL: $*" >&2; exit 1; }
+assert_eq() { [ "$1" = "$2" ] || fail "$3: expected [$1], got [$2]"; }
+raw_message() { git cat-file commit "$1" | sed '1,/^$/d'; }
+assert_raw_message() {
+  printf '%s' "$2" >"$tmp/expected-message"
+  raw_message "$1" >"$tmp/actual-message"
+  cmp -s "$tmp/expected-message" "$tmp/actual-message" || fail "$3: message bytes differ"
+}
+
+make_editor() {
+  editor=$tmp/editor
+  cat >"$editor" <<'EOF'
+#!/bin/sh
+printf '%s' "$REWORD_MESSAGE" > "$1"
+EOF
+  chmod +x "$editor"
+  export GIT_EDITOR=$editor
+}
+
+commit() {
+  n=$1
+  shift
+  GIT_AUTHOR_DATE="@1700000$n +0000" GIT_COMMITTER_DATE="@1700000$n +0000" git commit --allow-empty "$@" >/dev/null
+}
+
+fixture() {
+  repo=$tmp/repo-$1
+  git init -q -b main "$repo"
+  cd "$repo"
+  git config user.name Tester
+  git config user.email tester@example.invalid
+  printf 'base\n' >conflict
+  git add conflict
+  commit 01 -m A; a=$(git rev-parse HEAD)
+  printf 'main\n' >conflict
+  git add conflict
+  commit 02 -m B; b=$(git rev-parse HEAD)
+  git branch side "$a"
+  git checkout -q side
+  printf 'side\n' >conflict
+  git add conflict
+  commit 03 -m S; side=$(git rev-parse HEAD)
+  git checkout -q main
+  if GIT_AUTHOR_DATE='@17000004 +0000' GIT_COMMITTER_DATE='@17000004 +0000' git merge --no-ff side -m M1 >/dev/null 2>&1; then
+    fail 'fixture merge unexpectedly had no conflict'
+  fi
+  printf 'resolved by hand\n' >conflict
+  git add conflict
+  GIT_AUTHOR_DATE='@17000004 +0000' GIT_COMMITTER_DATE='@17000004 +0000' git commit -m M1 >/dev/null
+  m1=$(git rev-parse HEAD)
+  [ "$(git rev-parse "$m1^{tree}")" != "$(git rev-parse "$b^{tree}")" ] || fail 'resolved merge tree equals first parent tree'
+  commit 05 -m C; c=$(git rev-parse HEAD)
+  git checkout -q -b topic
+  commit 06 -m T
+  git checkout -q main
+  GIT_AUTHOR_DATE='@17000007 +0000' GIT_COMMITTER_DATE='@17000007 +0000' git merge --no-ff topic -m M2 >/dev/null
+  m2=$(git rev-parse HEAD)
+  printf 'D with trailing spaces  ' >msg
+  d=$(GIT_AUTHOR_DATE='@17000008 +0000' GIT_COMMITTER_DATE='@17000008 +0000' git commit-tree HEAD^{tree} -p HEAD -F msg)
+  git update-ref HEAD "$d"
+}
+
+assert_recreated_history() {
+  old_target=$1 new_target=$2 old_head=$3 new_head=$4
+  git rev-list --ancestry-path --topo-order --reverse "$old_target..$old_head" >"$tmp/old-list"
+  git rev-list --ancestry-path --topo-order --reverse "$new_target..$new_head" >"$tmp/new-list"
+  old_count=$(wc -l <"$tmp/old-list" | tr -d ' ')
+  new_count=$(wc -l <"$tmp/new-list" | tr -d ' ')
+  assert_eq "$old_count" "$new_count" 'descendant count'
+  paste "$tmp/old-list" "$tmp/new-list" | while IFS='	' read -r old new; do
+    git cat-file commit "$old" | sed '/^tree /d;/^parent /d;/^committer /d' >"$tmp/old-object"
+    git cat-file commit "$new" | sed '/^tree /d;/^parent /d;/^committer /d' >"$tmp/new-object"
+    cmp -s "$tmp/old-object" "$tmp/new-object" || fail "descendant $old was not copied byte-for-byte"
+  done
+}
+
+assert_graph() {
+  pairs=$1
+  while IFS=' ' read -r old new; do
+    [ -n "$old" ] || continue
+    assert_eq "$(git rev-parse "$old^{tree}")" "$(git rev-parse "$new^{tree}")" "tree for $old"
+    old_parents=$(git show -s --format=%P "$old")
+    expected=
+    for parent in $old_parents; do
+      mapped=$(awk -v old="$parent" '$1 == old { print $2; exit }' "$pairs")
+      expected="${expected}${expected:+ }${mapped:-$parent}"
+    done
+    assert_eq "$expected" "$(git show -s --format=%P "$new")" "ordered parents for $old"
+  done <"$pairs"
+}
+
+make_editor
+fixture two-merges
+old_head=$d old_side=$side
+REWORD_MESSAGE='B rewritten  ' git reword "$b"
+new_b=$(git rev-parse HEAD~4)
+assert_raw_message "$new_b" 'B rewritten  ' 'target message'
+assert_eq "$old_side" "$(git rev-parse HEAD~3^2)" 'side parent remains untouched'
+assert_recreated_history "$b" "$new_b" "$old_head" HEAD
+assert_eq "$(git rev-parse "$old_head^{tree}")" "$(git rev-parse 'HEAD^{tree}')" 'final tree'
+{
+  printf '%s %s\n' "$b" "$new_b"
+  printf '%s %s\n' "$m1" "$(git rev-parse HEAD~3)"
+  printf '%s %s\n' "$c" "$(git rev-parse HEAD~2)"
+  printf '%s %s\n' "$m2" "$(git rev-parse HEAD~1)"
+  printf '%s %s\n' "$d" "$(git rev-parse HEAD)"
+  printf '%s %s\n' "$(git rev-parse "$m2^2")" "$(git rev-parse HEAD^1^2)"
+} >"$tmp/pairs"
+assert_graph "$tmp/pairs"
+
+fixture merge-target
+old_head=$d
+REWORD_MESSAGE='M1 rewritten' git reword "$m1"
+new_m1=$(git rev-parse HEAD~3)
+assert_eq 'M1 rewritten' "$(raw_message "$new_m1")" 'merge target message'
+assert_recreated_history "$m1" "$new_m1" "$old_head" HEAD
+
+fixture head
+REWORD_MESSAGE='head rewritten' git reword "$d"
+assert_eq 'head rewritten' "$(raw_message HEAD)" 'HEAD message'
+
+fixture root
+old_head=$d
+REWORD_MESSAGE='root rewritten' git reword "$a"
+new_a=$(git rev-list --max-parents=0 HEAD)
+assert_eq 'root rewritten' "$(raw_message "$new_a")" 'root message'
+assert_recreated_history "$a" "$new_a" "$old_head" HEAD
+
+printf '%s\n' 'ok - git reword preserves DAGs and raw descendant messages'
