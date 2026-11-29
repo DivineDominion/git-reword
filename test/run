@@ -14,7 +14,7 @@ export PATH
 
 fail() { printf '%s\n' "FAIL: $*" >&2; exit 1; }
 assert_eq() { [ "$1" = "$2" ] || fail "$3: expected [$1], got [$2]"; }
-raw_message() { git cat-file commit "$1" | sed '1,/^$/d'; }
+raw_message() { git cat-file commit "$1" | LC_ALL=C sed '1,/^$/d'; }
 assert_raw_message() {
   printf '%s' "$2" >"$tmp/expected-message"
   raw_message "$1" >"$tmp/actual-message"
@@ -429,5 +429,48 @@ if REWORD_MARKER="$marker" GIT_EDITOR="$marker_editor" git reword "$b" --update-
 fi
 [ ! -e "$marker" ] || fail 'invalid ref mode opened the editor'
 
+
+make_editor
+metadata_repo=$tmp/metadata
+git init -qb main "$metadata_repo"
+cd "$metadata_repo"
+git config user.name Fixture
+git config user.email fixture@example.invalid
+commit 21 -m base
+printf 'legacy \351  \nparent %s\ngpgsig not-a-signature\nmergetag not-a-tag' "$(git rev-parse HEAD)" >"$tmp/legacy-message"
+legacy=$(git -c i18n.commitEncoding=ISO-8859-1 commit-tree HEAD^{tree} -p HEAD -F "$tmp/legacy-message")
+git update-ref HEAD "$legacy"
+git config i18n.commitEncoding ISO-8859-1
+REWORD_MESSAGE='new base' git reword HEAD^ >"$tmp/metadata-output" 2>"$tmp/metadata-err"
+raw_message HEAD >"$tmp/actual-message"
+cmp -s "$tmp/legacy-message" "$tmp/actual-message" || fail 'legacy encoding or message bytes changed'
+if grep -Eq 'gpgsig|mergetag' "$tmp/metadata-err"; then
+  fail 'message body was mistaken for signed metadata'
+fi
+git cat-file commit HEAD >"$tmp/actual-object"
+assert_eq 'encoding ISO-8859-1' "$(LC_ALL=C sed -n '/^$/q; /^encoding /p' "$tmp/actual-object")" 'legacy encoding header'
+git cat-file commit HEAD^ >"$tmp/utf8-object"
+assert_eq '' "$(LC_ALL=C sed -n '/^$/q; /^encoding /p' "$tmp/utf8-object")" 'configured encoding leaked into UTF-8 target'
+
+if command -v ssh-keygen >/dev/null && ssh-keygen -qt ed25519 -N '' -f "$tmp/signing-key" >/dev/null 2>&1; then
+  git config gpg.format ssh
+  git config user.signingKey "$tmp/signing-key"
+  printf 'fixture@example.invalid %s\n' "$(cat "$tmp/signing-key.pub")" >"$tmp/allowed-signers"
+  git config gpg.ssh.allowedSignersFile "$tmp/allowed-signers"
+  git switch -qc tagged
+  commit 22 -m 'tagged side'
+  git tag -s signed-side -m 'signed side'
+  git switch -q main
+  commit 23 -m 'main side'
+  git merge --no-ff signed-side -m 'merge signed tag' >/dev/null
+  git config commit.gpgsign true
+  commit 24 -m 'signed tip'
+  git verify-commit HEAD >/dev/null 2>&1 || fail 'fixture tip is unsigned'
+  REWORD_MESSAGE='rewritten merge' git reword HEAD^ >"$tmp/signing-out" 2>"$tmp/signing-err"
+  grep -q 'mergetag' "$tmp/signing-err" || fail 'mergetag removal went unreported'
+  grep -q 'gpgsig' "$tmp/signing-err" || fail 'signature replacement went unreported'
+  git verify-commit HEAD HEAD^ >/dev/null 2>&1 || fail 'replacement commits are unsigned'
+  printf '%s\n' 'ok - SSH signatures were replaced and verified'
+fi
 
 printf '%s\n' 'ok - git reword preserves DAGs and raw descendant messages'
