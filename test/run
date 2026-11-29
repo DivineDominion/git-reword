@@ -1,9 +1,14 @@
 #!/bin/sh
 set -eu
 
+local_git_env=$(git rev-parse --local-env-vars)
+unset $local_git_env
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-reword-test.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+tmp=$(mktemp -d /tmp/git-reword-test.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 PATH="$root:$PATH"
 export PATH
 
@@ -103,7 +108,7 @@ fixture two-merges
 old_head=$d old_side=$side
 REWORD_MESSAGE='B rewritten  ' git reword "$b"
 new_b=$(git rev-parse HEAD~4)
-assert_raw_message "$new_b" 'B rewritten  ' 'target message'
+assert_eq 'B rewritten' "$(raw_message "$new_b")" 'target message is cleaned'
 assert_eq "$old_side" "$(git rev-parse HEAD~3^2)" 'side parent remains untouched'
 assert_recreated_history "$b" "$new_b" "$old_head" HEAD
 assert_eq "$(git rev-parse "$old_head^{tree}")" "$(git rev-parse 'HEAD^{tree}')" 'final tree'
@@ -134,5 +139,114 @@ REWORD_MESSAGE='root rewritten' git reword "$a"
 new_a=$(git rev-list --max-parents=0 HEAD)
 assert_eq 'root rewritten' "$(raw_message "$new_a")" 'root message'
 assert_recreated_history "$a" "$new_a" "$old_head" HEAD
+
+fixture unchanged
+old_head=$d
+make_editor
+REWORD_MESSAGE="$(raw_message "$b")" git reword "$b"
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'unchanged editor result leaves HEAD alone'
+
+fixture empty-message
+old_head=$d
+make_editor
+REWORD_MESSAGE=''
+export REWORD_MESSAGE
+if git reword "$b" >"$tmp/empty-output" 2>"$tmp/empty-error"; then
+  fail 'empty message unexpectedly succeeded'
+fi
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'empty message leaves HEAD alone'
+
+fixture editor-failure
+old_head=$d
+failing_editor=$tmp/failing-editor
+cat >"$failing_editor" <<'EOF'
+#!/bin/sh
+exit 23
+EOF
+chmod +x "$failing_editor"
+GIT_EDITOR=$failing_editor
+export GIT_EDITOR
+if git reword "$b" >"$tmp/editor-output" 2>"$tmp/editor-error"; then
+  fail 'failed editor unexpectedly succeeded'
+fi
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'failed editor leaves HEAD alone'
+
+fixture editor-command
+old_head=$d
+editor_dir="$tmp/editor command"
+mkdir "$editor_dir"
+editor_with_space="$editor_dir/write message"
+cat >"$editor_with_space" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '%s' "$last" >"$EDITOR_PATH_LOG"
+cp "$last" "$EDITOR_TEMPLATE_LOG"
+printf '%s' "$REWORD_MESSAGE" >"$last"
+EOF
+chmod +x "$editor_with_space"
+git config core.commentChar ';'
+GIT_EDITOR="'$editor_with_space' --unused-flag"
+EDITOR_PATH_LOG="$tmp/editor-path"
+EDITOR_TEMPLATE_LOG="$tmp/editor-template"
+REWORD_MESSAGE='edited through a command string'
+export GIT_EDITOR EDITOR_PATH_LOG EDITOR_TEMPLATE_LOG REWORD_MESSAGE
+git reword "$b"
+assert_eq "$(git rev-parse --git-path COMMIT_EDITMSG)" "$(cat "$tmp/editor-path")" 'editor receives COMMIT_EDITMSG through quoted command'
+assert_eq 'edited through a command string' "$(raw_message HEAD~4)" 'editor command string changes message'
+assert_eq '; Please enter the commit message for your changes.' "$(tail -n 1 "$tmp/editor-template")" 'hint uses configured comment character'
+
+fixture comment-character
+git config core.commentChar ';'
+make_editor
+REWORD_MESSAGE='first line
+; this is stripped
+second line'
+export REWORD_MESSAGE
+git reword "$b"
+assert_eq 'first line
+second line' "$(raw_message HEAD~4)" 'configured comment character is stripped'
+
+fixture dirty
+printf 'staged change\n' >conflict
+git add conflict
+printf 'unstaged change\n' >conflict
+git status --porcelain >"$tmp/status-before"
+git diff --cached --binary >"$tmp/index-before"
+git diff --binary >"$tmp/worktree-before"
+make_editor
+REWORD_MESSAGE='dirty rewrite'
+export REWORD_MESSAGE
+git reword "$b"
+git status --porcelain >"$tmp/status-after"
+git diff --cached --binary >"$tmp/index-after"
+git diff --binary >"$tmp/worktree-after"
+cmp -s "$tmp/status-before" "$tmp/status-after" || fail 'dirty status changed'
+cmp -s "$tmp/index-before" "$tmp/index-after" || fail 'staged contents changed'
+cmp -s "$tmp/worktree-before" "$tmp/worktree-after" || fail 'worktree contents changed'
+
+fixture raw-noop
+old_head=$d
+git cat-file commit "$d" >"$tmp/raw-noop-before"
+GIT_EDITOR=: git reword "$d"
+git cat-file commit HEAD >"$tmp/raw-noop-after"
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'untouched editor result leaves unusual message alone'
+cmp -s "$tmp/raw-noop-before" "$tmp/raw-noop-after" || fail 'untouched unusual raw message changed'
+
+fixture non-ancestor
+git checkout -q -b outsider "$a"
+commit 09 -m outsider
+outsider=$(git rev-parse HEAD)
+git checkout -q main
+old_head=$d
+if GIT_EDITOR=: git reword "$outsider" >"$tmp/non-ancestor-output" 2>"$tmp/non-ancestor-error"; then
+  fail 'non-ancestor unexpectedly permitted reword'
+fi
+assert_eq "$old_head" "$(git rev-parse HEAD)" 'non-ancestor leaves HEAD alone'
+
+unborn=$tmp/unborn
+git init -q -b main "$unborn"
+if git -C "$unborn" reword HEAD >"$tmp/unborn-output" 2>"$tmp/unborn-error"; then
+  fail 'unborn HEAD unexpectedly permitted reword'
+fi
 
 printf '%s\n' 'ok - git reword preserves DAGs and raw descendant messages'

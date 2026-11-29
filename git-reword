@@ -8,21 +8,34 @@ die() {
 
 [ "$#" -eq 1 ] || die 'usage: git reword <commit>'
 git rev-parse --git-dir >/dev/null 2>&1 || die 'not a Git repository'
+
 head=$(git rev-parse --verify HEAD 2>/dev/null) || die 'HEAD is unborn'
 target=$(git rev-parse --verify --end-of-options "$1^{commit}" 2>/dev/null) || die "not a commit: $1"
 git merge-base --is-ancestor "$target" "$head" || die 'commit is not an ancestor of HEAD'
 
-editmsg=$(git rev-parse --git-path COMMIT_EDITMSG)
-target_object=$(mktemp "${TMPDIR:-/tmp}/git-reword-object.XXXXXX") || die 'cannot create temporary file'
-trap 'rm -f "$target_object"' EXIT HUP INT TERM
-git cat-file commit "$target" >"$target_object" || die 'cannot read target commit'
-sed '1,/^$/d' "$target_object" >"$editmsg"
-editor=$(git var GIT_EDITOR) || die 'cannot determine editor'
-"$editor" "$editmsg" || die 'editor failed'
-[ -s "$editmsg" ] || die 'empty commit message'
-
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-reword.XXXXXX") || die 'cannot create temporary directory'
-trap 'rm -f "$target_object"; rm -rf "$tmp"' EXIT HUP INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+editmsg=$(git rev-parse --git-path COMMIT_EDITMSG)
+original=$tmp/original-message
+template=$tmp/editor-template
+cleaned=$tmp/cleaned-message
+target_object=$tmp/target-object
+git cat-file commit "$target" >"$target_object" || die 'cannot read target commit'
+sed '1,/^$/d' "$target_object" >"$original"
+cp "$original" "$editmsg"
+{
+  printf '\n\n'
+  printf '%s\n' 'Please enter the commit message for your changes.' | git stripspace --comment-lines
+} >>"$editmsg"
+cp "$editmsg" "$template"
+editor=$(git var GIT_EDITOR) || die 'cannot determine editor'
+sh -c "$editor \"\$@\"" "$editor" "$editmsg" || die 'editor failed'
+cmp -s "$template" "$editmsg" && exit 0
+git stripspace --strip-comments <"$editmsg" >"$cleaned"
+[ -s "$cleaned" ] || die 'empty commit message'
+cmp -s "$original" "$cleaned" && exit 0
+
 map=$tmp/map
 mkdir "$map"
 
@@ -50,7 +63,7 @@ recreate() {
   GIT_AUTHOR_NAME="$name" GIT_AUTHOR_EMAIL="$email" GIT_AUTHOR_DATE="@$date" git commit-tree "$@" -F "$message"
 }
 
-new_target=$(recreate "$target" "$editmsg")
+new_target=$(recreate "$target" "$cleaned")
 printf '%s\n' "$new_target" >"$map/$target"
 
 descendants=$(git rev-list --ancestry-path --topo-order --reverse "$target..$head") || die 'cannot list descendants'
