@@ -3,6 +3,8 @@ set -eu
 
 local_git_env=$(git rev-parse --local-env-vars)
 unset $local_git_env
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE
+unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -474,3 +476,28 @@ if command -v ssh-keygen >/dev/null && ssh-keygen -qt ed25519 -N '' -f "$tmp/sig
 fi
 
 printf '%s\n' 'ok - git reword preserves DAGs and raw descendant messages'
+
+oracle_case() {
+  # Older Git versions can still run the rest of the suite.
+  if ! git --list-cmds=builtins | grep -qx history; then
+    printf '%s\n' 'skip - git history oracle is unavailable'
+    return
+  fi
+  make_editor
+  oracle_repo=$tmp/oracle
+  git init -qb main "$oracle_repo"
+  cd "$oracle_repo"
+  git config user.name Fixture
+  git config user.email fixture@example.invalid
+  commit 01 -m 'base'
+  GIT_AUTHOR_NAME='Second Author' GIT_AUTHOR_EMAIL='second@example.invalid' commit 02 -m 'original subject'
+  commit 03 -m 'descendant'
+  oracle_old=$(git rev-parse HEAD)
+  REWORD_MESSAGE='revised subject' GIT_COMMITTER_DATE='@1700090000 +0000' git history reword HEAD^ --update-refs=head >/dev/null
+  oracle_expected=$(git rev-parse HEAD)
+  git update-ref HEAD "$oracle_old" "$oracle_expected"
+  REWORD_MESSAGE='revised subject' GIT_COMMITTER_DATE='@1700090000 +0000' git reword HEAD^ --update-refs=head >/dev/null
+  assert_eq "$oracle_expected" "$(git rev-parse HEAD)" 'linear history matches git history reword'
+  printf '%s\n' 'ok - linear history matches git history reword'
+}
+oracle_case
