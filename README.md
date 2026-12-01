@@ -37,4 +37,6 @@ The command reports remote-tracking refs that contain the target before opening 
 - Each worktree has one `git reword` editor at a time. After a forced termination, a stale directory at `git rev-parse --git-path reword-edit.lock` can be removed once the editor and command have exited.
 - A Git alias named `reword` can shadow the executable.
 
-Run the test suite with `sh test/run`. It builds disposable repositories under `/tmp` and uses `git history reword` as an additional linear-history check when available.
+## Project tasks
+
+Run `make` or `make help` to list the available targets. Run `make test` to test in disposable Git repositories under `/tmp`. The suite uses `git history reword` as an additional linear-history check when available.
