@@ -6,12 +6,13 @@ Git documents a merge-history limitation for its built-in `git history reword`. 
 
 ## Install
 
-From a checkout of this repository, symlink the executable into a directory on your `PATH`.
+From a checkout of this repository, run:
 
 ```sh
-mkdir -p "$HOME/.local/bin"
-ln -s "$PWD/git-reword" "$HOME/.local/bin/git-reword"
+make install
 ```
+
+This symlinks `git-reword` into `~/bin`, so updates to the checkout take effect automatically. Add `~/bin` to your `PATH` if needed, or choose another directory with `make install BINDIR="$HOME/.local/bin"`.
 
 ## Use
 
