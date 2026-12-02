@@ -28,6 +28,10 @@ The target must be reachable from `HEAD`. Git's configured editor opens the curr
 
 The command reports remote-tracking refs that contain the target before opening the editor. Successful updates print the old and new IDs for `HEAD` and any additional branches moved. Git applies the updates in one guarded ref transaction. The reflog records the old tip and the new message's subject.
 
+## Magit
+
+Magit can run the command with `magit-run-git-with-editor "reword" <commit>`. The message opens in Emacs with `git-commit-mode`. This also works for repositories opened over TRAMP when `git-reword` is installed on the remote host. A root-owned remote repository can stall on TRAMP's prompt about saving auto-save files to a local temporary directory.
+
 ## Limits
 
 - Start with an existing `HEAD` and finish any rebase, merge, cherry-pick, revert, or bisect before rewording.
